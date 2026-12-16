@@ -4,8 +4,9 @@ import streamlit as st
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
+from openpyxl.formatting.rule import CellIsRule
 
-st.set_page_config(page_title="CourseCheck - Study Group Excel Generator", page_icon="✅", layout="centered")
+st.set_page_config(page_title="CourseCheck - Study Group Tracker", page_icon="✅", layout="centered")
 
 def parse_pasted_syllabus(raw_text):
     lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
@@ -20,7 +21,6 @@ def parse_pasted_syllabus(raw_text):
     while i < len(lines):
         line = lines[i]
 
-        # Detect Section Number (e.g., "Section 1: Introduction" -> "1")
         sec_match = section_pattern.match(line)
         if sec_match:
             current_sec_num = sec_match.group(1)
@@ -52,7 +52,6 @@ def build_group_excel(items, students):
     ws = wb.active
     ws.title = "Study Tracker"
 
-    # Styling matching your screenshot
     header_font = Font(name="Arial", size=11, bold=True, color="000000")
     header_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
     body_font = Font(name="Arial", size=10, color="000000")
@@ -102,13 +101,25 @@ def build_group_excel(items, students):
         c_week.alignment = Alignment(horizontal="center", vertical="center")
         c_week.border = cell_border
 
-        # Student Checkbox Columns
+        # Student Checkbox Columns (Boolean FALSE converts cleanly to Checkboxes)
         for s_offset in range(len(students)):
             col_idx = 5 + s_offset
             c_chk = ws.cell(row=row_idx, column=col_idx, value=False)
-            c_chk.checkbox = True  # Native Excel Checkbox
+            c_chk.font = body_font
             c_chk.alignment = Alignment(horizontal="center", vertical="center")
             c_chk.border = cell_border
+
+    # Highlight checked (TRUE) cells in soft green automatically
+    if len(items) > 0 and len(students) > 0:
+        start_col = get_column_letter(5)
+        end_col = get_column_letter(4 + len(students))
+        end_row = len(items) + 1
+        green_fill = PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid")
+        green_font = Font(name="Arial", size=10, bold=True, color="166534")
+        ws.conditional_formatting.add(
+            f"{start_col}2:{end_col}{end_row}",
+            CellIsRule(operator="equal", formula=["TRUE"], stopIfTrue=True, fill=green_fill, font=green_font)
+        )
 
     # Set Column Widths
     ws.column_dimensions["A"].width = 10
@@ -131,7 +142,7 @@ def sanitize_filename(name):
 
 # --- Web App UI ---
 st.title("✅ CourseCheck Group Tracker")
-st.write("Generate a multi-student Excel checklist with clickable checkboxes from any Udemy course.")
+st.write("Generate a multi-student checklist from any Udemy course.")
 
 st.markdown("""
 **How to use:**
@@ -160,14 +171,15 @@ if st.button("Generate Excel Checklist", type="primary"):
         if not items:
             st.error("Couldn't detect any lectures. Make sure you clicked **'Expand all sections'** before copying.")
         else:
-            st.success(f"Extracted **{len(items)} items** with checkbox columns for: **{', '.join(students)}**!")
+            st.success(f"Extracted **{len(items)} items** with tracking columns for: **{', '.join(students)}**!")
             excel_data = build_group_excel(items, students)
             clean_name = sanitize_filename(course_title)
             
             st.download_button(
-                label="📥 Download Excel Checklist (.xlsx)",
+                label="📥 Download Checklist (.xlsx)",
                 data=excel_data,
                 file_name=f"{clean_name}_Tracker.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 type="primary"
             )
+            st.caption("💡 **Tip for clickable checkboxes:** Highlight the student columns and click **Insert → Checkbox** in Excel 365 or Google Sheets.")
