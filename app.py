@@ -10,7 +10,6 @@ from openpyxl.formatting.rule import CellIsRule
 
 st.set_page_config(page_title="CourseCheck - Multi-Course Study Tracker", page_icon="✅", layout="centered")
 
-# Initialize session state to store multiple courses
 if "courses" not in st.session_state:
     st.session_state.courses = []
 
@@ -54,7 +53,6 @@ def parse_pasted_syllabus(raw_text):
     return items
 
 def sanitize_sheet_name(name, existing_names):
-    # Excel sheet names cannot exceed 31 chars or contain \ / ? * [ ] :
     clean = re.sub(r'[\\/*?:\[\]]', "", name).strip() or "Course"
     clean = clean[:28]
     candidate = clean
@@ -69,13 +67,17 @@ def sanitize_filename(name):
 
 def inject_native_checkboxes_multisheet(xlsx_buffer, sheet_specs):
     """
-    Injects Excel/Pages native OOXML checkbox metadata across multiple worksheets.
-    sheet_specs: dict mapping 'xl/worksheets/sheet1.xml' -> (start_col_idx, end_col_idx, start_row, end_row)
+    Injects Excel/Pages native OOXML checkbox metadata across multiple worksheets
+    using the exact OpenXML schema namespaces.
     """
     in_mem_zip = io.BytesIO()
     
-    feature_bag_xml = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<FeaturePropertyBags xmlns="http://microsoft.com">
+    MAIN_NS = "http://openxmlformats.org"
+    XFPB_NS = "http://microsoft.com"
+    REL_TYPE = "http://microsoft.com"
+
+    feature_bag_xml = f'''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<FeaturePropertyBags xmlns="{XFPB_NS}">
   <bag type="Checkbox"/>
   <bag type="XFControls">
     <bagId k="CellControl">0</bagId>
@@ -102,7 +104,7 @@ def inject_native_checkboxes_multisheet(xlsx_buffer, sheet_specs):
             # 2. Update xl/_rels/workbook.xml.rels
             rels_xml = zin.read('xl/_rels/workbook.xml.rels').decode('utf-8')
             if 'featurePropertyBag' not in rels_xml:
-                rel = '<Relationship Id="rId999" Type="http://microsoft.com" Target="featurePropertyBags/featurePropertyBag.xml"/></Relationships>'
+                rel = f'<Relationship Id="rId999" Type="{REL_TYPE}" Target="featurePropertyBags/featurePropertyBag.xml"/></Relationships>'
                 rels_xml = rels_xml.replace('</Relationships>', rel)
             zout.writestr('xl/_rels/workbook.xml.rels', rels_xml.encode('utf-8'))
 
@@ -111,24 +113,32 @@ def inject_native_checkboxes_multisheet(xlsx_buffer, sheet_specs):
 
             # 4. Update xl/styles.xml to add Checkbox cellXfs style
             styles_xml = zin.read('xl/styles.xml').decode('utf-8')
-            ET.register_namespace('', 'http://openxmlformats.org')
+            ET.register_namespace('', MAIN_NS)
+            ET.register_namespace('xfpb', XFPB_NS)
             root = ET.fromstring(styles_xml)
-            ns = {'main': 'http://openxmlformats.org'}
-            cellXfs = root.find('main:cellXfs', ns)
-            checkbox_xf_idx = int(cellXfs.attrib['count'])
             
-            new_xf = ET.Element('{http://openxmlformats.org}xf', {
+            cellXfs = root.find(f'{{{MAIN_NS}}}cellXfs')
+            if cellXfs is None:
+                # Fallback search by local tag name if namespace varies
+                for elem in root.iter():
+                    if elem.tag.endswith('cellXfs'):
+                        cellXfs = elem
+                        break
+
+            existing_xfs = list(cellXfs)
+            checkbox_xf_idx = len(existing_xfs)
+            
+            new_xf = ET.Element(f'{{{MAIN_NS}}}xf', {
                 'numFmtId': '0', 'fontId': '0', 'fillId': '0', 'borderId': '1', 'xfId': '0', 'applyAlignment': '1'
             })
-            ET.SubElement(new_xf, '{http://openxmlformats.org}alignment', {
+            ET.SubElement(new_xf, f'{{{MAIN_NS}}}alignment', {
                 'horizontal': 'center', 'vertical': 'center'
             })
-            extLst = ET.SubElement(new_xf, '{http://openxmlformats.org}extLst')
-            ext = ET.SubElement(extLst, '{http://openxmlformats.org}ext', {
-                'uri': '{C7286773-470A-42A8-94C5-96B5CB345126}',
-                'xmlns:xfpb': 'http://microsoft.com'
+            extLst = ET.SubElement(new_xf, f'{{{MAIN_NS}}}extLst')
+            ext = ET.SubElement(extLst, f'{{{MAIN_NS}}}ext', {
+                'uri': '{C7286773-470A-42A8-94C5-96B5CB345126}'
             })
-            ET.SubElement(ext, '{http://microsoft.com}xfComplement', {'i': '0'})
+            ET.SubElement(ext, f'{{{XFPB_NS}}}xfComplement', {'i': '0'})
             
             cellXfs.append(new_xf)
             cellXfs.attrib['count'] = str(checkbox_xf_idx + 1)
@@ -141,12 +151,15 @@ def inject_native_checkboxes_multisheet(xlsx_buffer, sheet_specs):
                     s_root = ET.fromstring(sheet_xml)
                     target_cols = {get_column_letter(c) for c in range(start_col_idx, end_col_idx + 1)}
                     
-                    for c_el in s_root.findall('.//{http://openxmlformats.org}c'):
-                        coord = c_el.attrib.get('r', '')
-                        col_part = ''.join(filter(str.isalpha, coord))
-                        row_part = int(''.join(filter(str.isdigit, coord)))
-                        if col_part in target_cols and start_row <= row_part <= end_row:
-                            c_el.attrib['s'] = str(checkbox_xf_idx)
+                    for c_el in s_root.iter():
+                        if c_el.tag.endswith('}c') or c_el.tag == 'c':
+                            coord = c_el.attrib.get('r', '')
+                            col_part = ''.join(filter(str.isalpha, coord))
+                            row_digits = ''.join(filter(str.isdigit, coord))
+                            if row_digits:
+                                row_part = int(row_digits)
+                                if col_part in target_cols and start_row <= row_part <= end_row:
+                                    c_el.attrib['s'] = str(checkbox_xf_idx)
 
                     zout.writestr(sheet_path, ET.tostring(s_root, encoding='utf-8', xml_declaration=True))
 
@@ -164,7 +177,6 @@ def inject_native_checkboxes_multisheet(xlsx_buffer, sheet_specs):
 
 def build_multicourse_workbook(courses, students):
     wb = openpyxl.Workbook()
-    # Remove default empty sheet
     wb.remove(wb.active)
 
     header_font = Font(name="Arial", size=11, bold=True, color="000000")
@@ -260,7 +272,6 @@ def build_multicourse_workbook(courses, students):
                 c_chk.alignment = Alignment(horizontal="center", vertical="center")
                 c_chk.border = cell_border
 
-        # Green highlight rule for checked cells
         if total_items > 0 and len(students) > 0:
             s_col = get_column_letter(5)
             e_col = get_column_letter(4 + len(students))
@@ -271,7 +282,6 @@ def build_multicourse_workbook(courses, students):
             )
             sheet_specs[f"xl/worksheets/sheet{idx}.xml"] = (5, 4 + len(students), start_row, end_row)
 
-        # Column Widths & Freeze Top 2 Rows (Completion + Headers)
         ws.column_dimensions["A"].width = 10
         ws.column_dimensions["B"].width = 68
         ws.column_dimensions["C"].width = 12
@@ -308,7 +318,6 @@ with col2:
 
 st.divider()
 
-# --- Add Course Section ---
 st.subheader("1. Add Courses as Tabs")
 st.caption("On Udemy, click **Expand all sections**, press **Ctrl+A** then **Ctrl+C**, and paste below.")
 
@@ -330,7 +339,6 @@ with st.form("add_course_form", clear_on_submit=True):
                 st.session_state.courses.append({"title": final_tab_name, "items": items})
                 st.success(f"Added tab **{final_tab_name}** ({len(items)} lectures)!")
 
-# --- Review Added Tabs & Download ---
 if st.session_state.courses:
     st.subheader(f"2. Ready to Export ({len(st.session_state.courses)} Course Tab{'s' if len(st.session_state.courses) > 1 else ''})")
     
