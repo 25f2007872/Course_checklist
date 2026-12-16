@@ -6,7 +6,7 @@ from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.formatting.rule import CellIsRule
 
-st.set_page_config(page_title="CourseCheck - Study Group Tracker", page_icon="✅", layout="centered")
+st.set_page_config(page_title="Udemy2XL - Study Group Tracker", page_icon="✅", layout="centered")
 
 def parse_pasted_syllabus(raw_text):
     lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
@@ -141,7 +141,7 @@ def sanitize_filename(name):
     return re.sub(r'[\\/*?:"<>|]', "", name)[:60].strip() or "Udemy_Study_Tracker"
 
 # --- Web App UI ---
-st.title("✅ CourseCheck Group Tracker")
+st.title("✅ Udemy2XL Progress Tracker")
 st.write("Generate a multi-student checklist from any Udemy course.")
 
 st.markdown("""
