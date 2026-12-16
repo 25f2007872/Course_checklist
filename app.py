@@ -1,12 +1,18 @@
 import io
 import re
+import zipfile
+import xml.etree.ElementTree as ET
 import streamlit as st
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.formatting.rule import CellIsRule
 
-st.set_page_config(page_title="Udemy2XL - Study Group Tracker", page_icon="✅", layout="centered")
+st.set_page_config(page_title="CourseCheck - Multi-Course Study Tracker", page_icon="✅", layout="centered")
+
+# Initialize session state to store multiple courses
+if "courses" not in st.session_state:
+    st.session_state.courses = []
 
 def parse_pasted_syllabus(raw_text):
     lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
@@ -47,13 +53,125 @@ def parse_pasted_syllabus(raw_text):
 
     return items
 
-def build_group_excel(items, students):
+def sanitize_sheet_name(name, existing_names):
+    # Excel sheet names cannot exceed 31 chars or contain \ / ? * [ ] :
+    clean = re.sub(r'[\\/*?:\[\]]', "", name).strip() or "Course"
+    clean = clean[:28]
+    candidate = clean
+    counter = 2
+    while candidate.lower() in [n.lower() for n in existing_names]:
+        candidate = f"{clean[:25]} ({counter})"
+        counter += 1
+    return candidate
+
+def sanitize_filename(name):
+    return re.sub(r'[\\/*?:"<>|]', "", name)[:60].strip() or "Study_Group_Tracker"
+
+def inject_native_checkboxes_multisheet(xlsx_buffer, sheet_specs):
+    """
+    Injects Excel/Pages native OOXML checkbox metadata across multiple worksheets.
+    sheet_specs: dict mapping 'xl/worksheets/sheet1.xml' -> (start_col_idx, end_col_idx, start_row, end_row)
+    """
+    in_mem_zip = io.BytesIO()
+    
+    feature_bag_xml = '''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<FeaturePropertyBags xmlns="http://microsoft.com">
+  <bag type="Checkbox"/>
+  <bag type="XFControls">
+    <bagId k="CellControl">0</bagId>
+  </bag>
+  <bag type="XFComplement">
+    <bagId k="XFControls">1</bagId>
+  </bag>
+  <bag type="XFComplements" extRef="XFComplementsMapper">
+    <a k="MappedFeaturePropertyBags">
+      <bagId>2</bagId>
+    </a>
+  </bag>
+</FeaturePropertyBags>'''
+
+    with zipfile.ZipFile(xlsx_buffer, 'r') as zin:
+        with zipfile.ZipFile(in_mem_zip, 'w', zipfile.ZIP_DEFLATED) as zout:
+            # 1. Update [Content_Types].xml
+            ct_xml = zin.read('[Content_Types].xml').decode('utf-8')
+            if 'featurePropertyBag' not in ct_xml:
+                override = '<Override PartName="/xl/featurePropertyBags/featurePropertyBag.xml" ContentType="application/vnd.ms-excel.featurepropertybag+xml"/></Types>'
+                ct_xml = ct_xml.replace('</Types>', override)
+            zout.writestr('[Content_Types].xml', ct_xml.encode('utf-8'))
+
+            # 2. Update xl/_rels/workbook.xml.rels
+            rels_xml = zin.read('xl/_rels/workbook.xml.rels').decode('utf-8')
+            if 'featurePropertyBag' not in rels_xml:
+                rel = '<Relationship Id="rId999" Type="http://microsoft.com" Target="featurePropertyBags/featurePropertyBag.xml"/></Relationships>'
+                rels_xml = rels_xml.replace('</Relationships>', rel)
+            zout.writestr('xl/_rels/workbook.xml.rels', rels_xml.encode('utf-8'))
+
+            # 3. Add featurePropertyBag.xml
+            zout.writestr('xl/featurePropertyBags/featurePropertyBag.xml', feature_bag_xml.encode('utf-8'))
+
+            # 4. Update xl/styles.xml to add Checkbox cellXfs style
+            styles_xml = zin.read('xl/styles.xml').decode('utf-8')
+            ET.register_namespace('', 'http://openxmlformats.org')
+            root = ET.fromstring(styles_xml)
+            ns = {'main': 'http://openxmlformats.org'}
+            cellXfs = root.find('main:cellXfs', ns)
+            checkbox_xf_idx = int(cellXfs.attrib['count'])
+            
+            new_xf = ET.Element('{http://openxmlformats.org}xf', {
+                'numFmtId': '0', 'fontId': '0', 'fillId': '0', 'borderId': '1', 'xfId': '0', 'applyAlignment': '1'
+            })
+            ET.SubElement(new_xf, '{http://openxmlformats.org}alignment', {
+                'horizontal': 'center', 'vertical': 'center'
+            })
+            extLst = ET.SubElement(new_xf, '{http://openxmlformats.org}extLst')
+            ext = ET.SubElement(extLst, '{http://openxmlformats.org}ext', {
+                'uri': '{C7286773-470A-42A8-94C5-96B5CB345126}',
+                'xmlns:xfpb': 'http://microsoft.com'
+            })
+            ET.SubElement(ext, '{http://microsoft.com}xfComplement', {'i': '0'})
+            
+            cellXfs.append(new_xf)
+            cellXfs.attrib['count'] = str(checkbox_xf_idx + 1)
+            zout.writestr('xl/styles.xml', ET.tostring(root, encoding='utf-8', xml_declaration=True))
+
+            # 5. Update every worksheet XML with checkboxes
+            for sheet_path, (start_col_idx, end_col_idx, start_row, end_row) in sheet_specs.items():
+                if sheet_path in zin.namelist():
+                    sheet_xml = zin.read(sheet_path).decode('utf-8')
+                    s_root = ET.fromstring(sheet_xml)
+                    target_cols = {get_column_letter(c) for c in range(start_col_idx, end_col_idx + 1)}
+                    
+                    for c_el in s_root.findall('.//{http://openxmlformats.org}c'):
+                        coord = c_el.attrib.get('r', '')
+                        col_part = ''.join(filter(str.isalpha, coord))
+                        row_part = int(''.join(filter(str.isdigit, coord)))
+                        if col_part in target_cols and start_row <= row_part <= end_row:
+                            c_el.attrib['s'] = str(checkbox_xf_idx)
+
+                    zout.writestr(sheet_path, ET.tostring(s_root, encoding='utf-8', xml_declaration=True))
+
+            # 6. Copy remaining files untouched
+            handled = {
+                '[Content_Types].xml', 'xl/_rels/workbook.xml.rels', 'xl/styles.xml'
+            }.union(set(sheet_specs.keys()))
+            
+            for item in zin.infolist():
+                if item.filename not in handled:
+                    zout.writestr(item, zin.read(item.filename))
+
+    in_mem_zip.seek(0)
+    return in_mem_zip
+
+def build_multicourse_workbook(courses, students):
     wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "Study Tracker"
+    # Remove default empty sheet
+    wb.remove(wb.active)
 
     header_font = Font(name="Arial", size=11, bold=True, color="000000")
     header_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    progress_label_font = Font(name="Arial", size=10, bold=True, color="334155")
+    progress_pct_font = Font(name="Arial", size=11, bold=True, color="16A34A")
+    progress_fill = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
     body_font = Font(name="Arial", size=10, color="000000")
     
     thin_side = Side(style="thin", color="E2E8F0")
@@ -62,124 +180,190 @@ def build_group_excel(items, students):
     cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
     header_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=header_bottom)
 
-    # Row 1: Headers (Section, Title, Time, Week, + Student Names)
-    headers = ["Section", "Title", "Time", "Week"] + students
-    ws.append(headers)
-    ws.row_dimensions[1].height = 24
+    sheet_specs = {}
+    used_names = []
 
-    for col_idx in range(1, len(headers) + 1):
-        cell = ws.cell(row=1, column=col_idx)
-        cell.font = header_font
-        cell.fill = header_fill
-        cell.border = header_border
-        cell.alignment = Alignment(
-            horizontal="center" if col_idx in [1, 4] or col_idx >= 5 else "left",
-            vertical="center"
-        )
+    for idx, course in enumerate(courses, start=1):
+        sheet_title = sanitize_sheet_name(course["title"], used_names)
+        used_names.append(sheet_title)
+        ws = wb.create_sheet(title=sheet_title)
 
-    # Populate Rows starting at Row 2
-    for row_idx, (sec_num, title, duration) in enumerate(items, start=2):
-        ws.row_dimensions[row_idx].height = 20
+        items = course["items"]
+        total_items = len(items)
+        start_row = 3
+        end_row = total_items + 2
 
-        c_sec = ws.cell(row=row_idx, column=1, value=sec_num)
-        c_sec.font = body_font
-        c_sec.alignment = Alignment(horizontal="right", vertical="center")
-        c_sec.border = cell_border
+        # --- ROW 1: Total Completion Summary Bar ---
+        ws.row_dimensions[1].height = 24
+        for c_i in range(1, 5 + len(students)):
+            cell = ws.cell(row=1, column=c_i)
+            cell.fill = progress_fill
+            cell.border = cell_border
 
-        c_title = ws.cell(row=row_idx, column=2, value=title)
-        c_title.font = body_font
-        c_title.alignment = Alignment(horizontal="left", vertical="center")
-        c_title.border = cell_border
+        ws.cell(row=1, column=2, value="Total Completion:").font = progress_label_font
+        ws.cell(row=1, column=2).alignment = Alignment(horizontal="right", vertical="center")
 
-        c_time = ws.cell(row=row_idx, column=3, value=duration)
-        c_time.font = body_font
-        c_time.alignment = Alignment(horizontal="left", vertical="center")
-        c_time.border = cell_border
-
-        c_week = ws.cell(row=row_idx, column=4, value="")
-        c_week.font = body_font
-        c_week.alignment = Alignment(horizontal="center", vertical="center")
-        c_week.border = cell_border
-
-        # Student Checkbox Columns (Boolean FALSE converts cleanly to Checkboxes)
         for s_offset in range(len(students)):
             col_idx = 5 + s_offset
-            c_chk = ws.cell(row=row_idx, column=col_idx, value=False)
-            c_chk.font = body_font
-            c_chk.alignment = Alignment(horizontal="center", vertical="center")
-            c_chk.border = cell_border
+            col_letter = get_column_letter(col_idx)
+            pct_cell = ws.cell(
+                row=1,
+                column=col_idx,
+                value=f"=IFERROR(COUNTIF({col_letter}{start_row}:{col_letter}{end_row}, TRUE)/COUNTA(B{start_row}:B{end_row}), 0)"
+            )
+            pct_cell.number_format = "0.0%"
+            pct_cell.font = progress_pct_font
+            pct_cell.alignment = Alignment(horizontal="center", vertical="center")
 
-    # Highlight checked (TRUE) cells in soft green automatically
-    if len(items) > 0 and len(students) > 0:
-        start_col = get_column_letter(5)
-        end_col = get_column_letter(4 + len(students))
-        end_row = len(items) + 1
-        green_fill = PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid")
-        green_font = Font(name="Arial", size=10, bold=True, color="166534")
-        ws.conditional_formatting.add(
-            f"{start_col}2:{end_col}{end_row}",
-            CellIsRule(operator="equal", formula=["TRUE"], stopIfTrue=True, fill=green_fill, font=green_font)
-        )
+        # --- ROW 2: Table Headers ---
+        headers = ["Section", "Title", "Time", "Week"] + students
+        ws.row_dimensions[2].height = 24
 
-    # Set Column Widths
-    ws.column_dimensions["A"].width = 10
-    ws.column_dimensions["B"].width = 68
-    ws.column_dimensions["C"].width = 12
-    ws.column_dimensions["D"].width = 10
-    for s_offset in range(len(students)):
-        col_letter = get_column_letter(5 + s_offset)
-        ws.column_dimensions[col_letter].width = 14
+        for col_idx, text in enumerate(headers, start=1):
+            cell = ws.cell(row=2, column=col_idx, value=text)
+            cell.font = header_font
+            cell.fill = header_fill
+            cell.border = header_border
+            cell.alignment = Alignment(
+                horizontal="center" if col_idx in [1, 4] or col_idx >= 5 else "left",
+                vertical="center"
+            )
 
-    ws.freeze_panes = "A2"
+        # --- ROW 3+: Lecture Items ---
+        for row_idx, (sec_num, title, duration) in enumerate(items, start=start_row):
+            ws.row_dimensions[row_idx].height = 20
 
-    output = io.BytesIO()
-    wb.save(output)
-    output.seek(0)
-    return output
+            c_sec = ws.cell(row=row_idx, column=1, value=sec_num)
+            c_sec.font = body_font
+            c_sec.alignment = Alignment(horizontal="right", vertical="center")
+            c_sec.border = cell_border
 
-def sanitize_filename(name):
-    return re.sub(r'[\\/*?:"<>|]', "", name)[:60].strip() or "Udemy_Study_Tracker"
+            c_title = ws.cell(row=row_idx, column=2, value=title)
+            c_title.font = body_font
+            c_title.alignment = Alignment(horizontal="left", vertical="center")
+            c_title.border = cell_border
 
-# --- Web App UI ---
-st.title("✅ Udemy2XL Progress Tracker")
-st.write("Generate a multi-student checklist from any Udemy course.")
+            c_time = ws.cell(row=row_idx, column=3, value=duration)
+            c_time.font = body_font
+            c_time.alignment = Alignment(horizontal="left", vertical="center")
+            c_time.border = cell_border
 
-st.markdown("""
-**How to use:**
-1. Open your Udemy course page and click **Expand all sections** under *Course content*.
-2. Press **Ctrl + A** (or **Cmd + A** on Mac) and **Ctrl + C** (or **Cmd + C**).
-3. Enter your study group names and paste the syllabus below!
-""")
+            c_week = ws.cell(row=row_idx, column=4, value="")
+            c_week.font = body_font
+            c_week.alignment = Alignment(horizontal="center", vertical="center")
+            c_week.border = cell_border
+
+            for s_offset in range(len(students)):
+                col_idx = 5 + s_offset
+                c_chk = ws.cell(row=row_idx, column=col_idx, value=False)
+                c_chk.font = body_font
+                c_chk.alignment = Alignment(horizontal="center", vertical="center")
+                c_chk.border = cell_border
+
+        # Green highlight rule for checked cells
+        if total_items > 0 and len(students) > 0:
+            s_col = get_column_letter(5)
+            e_col = get_column_letter(4 + len(students))
+            green_fill = PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid")
+            ws.conditional_formatting.add(
+                f"{s_col}{start_row}:{e_col}{end_row}",
+                CellIsRule(operator="equal", formula=["TRUE"], stopIfTrue=True, fill=green_fill)
+            )
+            sheet_specs[f"xl/worksheets/sheet{idx}.xml"] = (5, 4 + len(students), start_row, end_row)
+
+        # Column Widths & Freeze Top 2 Rows (Completion + Headers)
+        ws.column_dimensions["A"].width = 10
+        ws.column_dimensions["B"].width = 68
+        ws.column_dimensions["C"].width = 12
+        ws.column_dimensions["D"].width = 10
+        for s_offset in range(len(students)):
+            col_letter = get_column_letter(5 + s_offset)
+            ws.column_dimensions[col_letter].width = 14
+
+        ws.freeze_panes = "A3"
+
+    raw_output = io.BytesIO()
+    wb.save(raw_output)
+    raw_output.seek(0)
+
+    if sheet_specs:
+        return inject_native_checkboxes_multisheet(raw_output, sheet_specs)
+    return raw_output
+
+# ================= WEB APP UI =================
+st.title("✅ CourseCheck Multi-Course Tracker")
+st.write("Build a multi-tab study checklist with live completion percentages and clickable checkboxes for **Excel** or **Apple Pages**.")
+
+platform = st.radio(
+    "Choose your app:",
+    ["📊 Microsoft Excel (Windows / Mac / Web)", "📄 Apple Pages (Mac / iPad)"],
+    horizontal=True
+)
 
 col1, col2 = st.columns(2)
 with col1:
-    course_title = st.text_input("Course Name (for filename)", placeholder="e.g., Full Stack Bootcamp")
+    workbook_name = st.text_input("Workbook Filename", value="Udemy_Study_Plan")
 with col2:
     students_input = st.text_input("Student Names (comma-separated)", value="Preethy, Mazen")
 
-pasted_text = st.text_area("Paste Copied Udemy Syllabus Here", height=240, placeholder="Section 1: Introduction\n1. Welcome to the Course\n03:45...")
+st.divider()
 
-if st.button("Generate Excel Checklist", type="primary"):
-    if not pasted_text.strip():
-        st.warning("Please paste the copied text from your Udemy course page first.")
-    else:
-        students = [s.strip() for s in students_input.split(",") if s.strip()]
-        if not students:
-            students = ["Student 1"]
+# --- Add Course Section ---
+st.subheader("1. Add Courses as Tabs")
+st.caption("On Udemy, click **Expand all sections**, press **Ctrl+A** then **Ctrl+C**, and paste below.")
 
-        items = parse_pasted_syllabus(pasted_text)
-        if not items:
-            st.error("Couldn't detect any lectures. Make sure you clicked **'Expand all sections'** before copying.")
+with st.form("add_course_form", clear_on_submit=True):
+    tab_title = st.text_input("Course Tab Name", placeholder="e.g., React Bootcamp (max 28 chars)")
+    pasted_text = st.text_area("Paste Copied Udemy Syllabus", height=180, placeholder="Section 1: Introduction\n1. Welcome to the Course\n03:45...")
+    submitted = st.form_submit_button("➕ Add Course Tab", type="secondary")
+
+    if submitted:
+        if not pasted_text.strip():
+            st.warning("Please paste the copied Udemy syllabus before adding.")
         else:
-            st.success(f"Extracted **{len(items)} items** with tracking columns for: **{', '.join(students)}**!")
-            excel_data = build_group_excel(items, students)
-            clean_name = sanitize_filename(course_title)
-            
-            st.download_button(
-                label="📥 Download Checklist (.xlsx)",
-                data=excel_data,
-                file_name=f"{clean_name}_Tracker.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                type="primary"
-            )
-            st.caption("💡 **Tip for clickable checkboxes:** Highlight the student columns and click **Insert → Checkbox** in Excel 365 or Google Sheets.")
+            items = parse_pasted_syllabus(pasted_text)
+            if not items:
+                st.error("No lectures detected! Make sure you clicked **'Expand all sections'** on Udemy before copying.")
+            else:
+                default_name = f"Course {len(st.session_state.courses) + 1}"
+                final_tab_name = tab_title.strip() or default_name
+                st.session_state.courses.append({"title": final_tab_name, "items": items})
+                st.success(f"Added tab **{final_tab_name}** ({len(items)} lectures)!")
+
+# --- Review Added Tabs & Download ---
+if st.session_state.courses:
+    st.subheader(f"2. Ready to Export ({len(st.session_state.courses)} Course Tab{'s' if len(st.session_state.courses) > 1 else ''})")
+    
+    for i, c in enumerate(st.session_state.courses):
+        c_col1, c_col2 = st.columns([4, 1])
+        with c_col1:
+            st.markdown(f"📑 **{c['title']}** — *{len(c['items'])} items*")
+        with c_col2:
+            if st.button("Remove", key=f"del_{i}"):
+                st.session_state.courses.pop(i)
+                st.rerun()
+
+    students = [s.strip() for s in students_input.split(",") if s.strip()] or ["Student 1"]
+    file_data = build_multicourse_workbook(st.session_state.courses, students)
+    clean_filename = sanitize_filename(workbook_name)
+    
+    is_pages = "Pages" in platform
+    btn_label = "📥 Download Multi-Tab File for Apple Pages (.xlsx)" if is_pages else "📥 Download Multi-Tab Excel File (.xlsx)"
+    suffix = "Pages" if is_pages else "Excel"
+
+    st.download_button(
+        label=btn_label,
+        data=file_data,
+        file_name=f"{clean_filename}_{suffix}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        type="primary"
+    )
+
+    if st.button("🗑️ Clear All Courses"):
+        st.session_state.courses = []
+        st.rerun()
+
+    if is_pages:
+        st.info("**Apple Pages Tip:** Right-click the downloaded `.xlsx` file → **Open With → Pages**. Each course tab becomes its own sheet inside Pages with working checkboxes and live completion percentages!")
+    else:
+        st.info("**Excel Tip:** Double-click the downloaded file in Excel 365 or Excel on the Web—Row 1 stays frozen at the top so you can watch your **Total Completion %** climb as you check off lectures!")
