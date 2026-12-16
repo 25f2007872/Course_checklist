@@ -1,38 +1,54 @@
 import io
-import os
+import re
 import streamlit as st
-from bs4 import BeautifulSoup
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.worksheet.datavalidation import DataValidation
 
-st.set_page_config(page_title="Udemy to Excel Checklist", page_icon="✅", layout="centered")
+st.set_page_config(page_title="CourseCheck - Udemy to Excel", page_icon="✅", layout="centered")
 
-def parse_udemy_html(html_content, fallback_title):
-    soup = BeautifulSoup(html_content, "html.parser")
-
-    course_title_el = soup.find("h1")
-    course_title = course_title_el.get_text(strip=True) if course_title_el else fallback_title
-
+def parse_pasted_syllabus(raw_text):
+    lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
     items = []
-    sections = soup.select('[data-purpose="section-panel"]')
+    current_section = "Course Content"
+    
+    # Regex patterns to identify Udemy's copied text structure
+    section_pattern = re.compile(r"^(Section\s+\d+[:\s-].*)", re.IGNORECASE)
+    duration_pattern = re.compile(r"^(\d{1,2}:\d{2}(?::\d{2})?|\d+\s*(?:min|hr|questions?|pages?))$", re.IGNORECASE)
+    meta_pattern = re.compile(r"^(\d+\s+lectures?\s*•.*|\d+\s*/\s*\d+\s*\|.*|Expand all sections|Collapse all sections|Course content|Preview|Start|Resources)$", re.IGNORECASE)
 
-    for s_idx, section in enumerate(sections, start=1):
-        sec_title_el = section.select_one('[data-purpose="section-title"]')
-        sec_title = sec_title_el.get_text(strip=True) if sec_title_el else f"Section {s_idx}"
+    i = 0
+    while i < len(lines):
+        line = lines[i]
 
-        lectures = section.select('[data-purpose="curriculum-item-container"]')
-        for lec in lectures:
-            lec_title_el = lec.select_one('[data-purpose="item-title"]')
-            dur_el = lec.select_one('[data-purpose="item-duration"]')
+        # Detect Section Headers (e.g., "Section 1: Introduction")
+        if section_pattern.match(line):
+            current_section = line
+            i += 1
+            continue
 
-            lec_title = lec_title_el.get_text(strip=True) if lec_title_el else ""
-            duration = dur_el.get_text(strip=True) if dur_el else ""
+        # Skip Udemy UI noise (e.g., "5 lectures • 24min", "Preview")
+        if meta_pattern.match(line) or duration_pattern.match(line):
+            i += 1
+            continue
 
-            if lec_title:
-                items.append((sec_title, lec_title, duration))
+        # Check if the next line is a duration (indicates current line is a lecture title)
+        next_line = lines[i + 1] if i + 1 < len(lines) else ""
+        next_next_line = lines[i + 2] if i + 2 < len(lines) else ""
 
-    return course_title, items
+        if duration_pattern.match(next_line):
+            items.append((current_section, line, next_line))
+            i += 2
+        elif next_line.lower() in ["preview", "start"] and duration_pattern.match(next_next_line):
+            items.append((current_section, line, next_next_line))
+            i += 3
+        else:
+            # Fallback for numbered lectures without clear duration lines (e.g., "1. Welcome")
+            if re.match(r"^\d+\.\s+.+", line):
+                items.append((current_section, line, ""))
+            i += 1
+
+    return items
 
 def build_excel_bytes(course_title, items):
     wb = openpyxl.Workbook()
@@ -99,36 +115,41 @@ def build_excel_bytes(course_title, items):
     output.seek(0)
     return output
 
+def sanitize_filename(name):
+    return re.sub(r'[\\/*?:"<>|]', "", name)[:60].strip() or "Udemy_Course"
+
 # --- Web App UI ---
-st.title("✅ Udemy to Excel Checklist")
-st.write("Turn any Udemy course syllabus into a trackable Excel study sheet.")
+st.title("✅ CourseCheck")
+st.write("Turn any Udemy course syllabus into a trackable Excel checklist in 10 seconds.")
 
-with st.expander("📖 How to get your Udemy HTML file (15 seconds)"):
-    st.markdown("""
-    1. Open your Udemy course page in your browser.
-    2. Scroll to **Course content** and click **Expand all sections**.
-    3. Press **Ctrl + S** (or **Cmd + S** on Mac) and save as **Webpage, HTML Only**.
-    4. Upload that `.html` file below!
-    """)
+st.markdown("""
+**How to use:**
+1. Open your Udemy course page and click **Expand all sections** under *Course content*.
+2. Highlight the syllabus with your mouse (or press **Ctrl + A** to select the whole page) and press **Ctrl + C** (or **Cmd + C** on Mac).
+3. Paste it into the box below!
+""")
 
-uploaded_file = st.file_uploader("Upload your saved Udemy HTML file", type=["html", "htm"])
+course_title = st.text_input("Course Name (Optional)", placeholder="e.g., 100 Days of Code: Python Bootcamp")
+pasted_text = st.text_area("Paste Copied Udemy Syllabus Here", height=250, placeholder="Section 1: Introduction\n1. Welcome to the Course\n03:45...")
 
-if uploaded_file is not None:
-    html_text = uploaded_file.getvalue().decode("utf-8", errors="ignore")
-    fallback_name = os.path.splitext(uploaded_file.name)[0]
-    
-    course_title, items = parse_udemy_html(html_text, fallback_name)
-    
-    if not items:
-        st.error("No lectures found! Make sure you clicked **'Expand all sections'** on Udemy before saving the webpage.")
+if st.button("Generate Excel Checklist", type="primary"):
+    if not pasted_text.strip():
+        st.warning("Please paste the copied text from your Udemy course page first.")
     else:
-        st.success(f"Found **{len(items)} lectures** in *{course_title}*!")
-        excel_data = build_excel_bytes(course_title, items)
-        
-        st.download_button(
-            label="📥 Download Excel Checklist (.xlsx)",
-            data=excel_data,
-            file_name=f"{fallback_name}_Checklist.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            type="primary"
-        )
+        items = parse_pasted_syllabus(pasted_text)
+        if not items:
+            st.error("Couldn't detect any lectures. Make sure you clicked **'Expand all sections'** before copying the page.")
+        else:
+            final_title = course_title.strip() or "Udemy Course Checklist"
+            st.success(f"Extracted **{len(items)} lectures** across your sections!")
+            
+            excel_data = build_excel_bytes(final_title, items)
+            clean_name = sanitize_filename(final_title)
+            
+            st.download_button(
+                label="📥 Download Excel Checklist (.xlsx)",
+                data=excel_data,
+                file_name=f"{clean_name}_Checklist.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                type="primary"
+            )
