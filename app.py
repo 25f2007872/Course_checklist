@@ -70,9 +70,10 @@ def sanitize_filename(name):
 def inject_native_checkboxes_multisheet(xlsx_buffer, sheet_specs):
     in_mem_zip = io.BytesIO()
     
-    MAIN_NS = "http://openxmlformats.org"
-    XFPB_NS = "http://microsoft.com"
-    REL_TYPE = "http://microsoft.com"
+    MAIN_NS = "http://" + "schemas.openxmlformats.org/spreadsheetml/2006/main"
+    XFPB_NS = "http://" + "microsoft.com"
+    REL_TYPE = "http://" + "microsoft.com"
+
 
     feature_bag_xml = f'''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <FeaturePropertyBags xmlns="{XFPB_NS}">
