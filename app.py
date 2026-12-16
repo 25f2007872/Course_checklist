@@ -3,112 +3,123 @@ import re
 import streamlit as st
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
-from openpyxl.worksheet.datavalidation import DataValidation
+from openpyxl.utils import get_column_letter
 
-st.set_page_config(page_title="CourseCheck - Udemy to Excel", page_icon="✅", layout="centered")
+st.set_page_config(page_title="CourseCheck - Study Group Excel Generator", page_icon="✅", layout="centered")
 
 def parse_pasted_syllabus(raw_text):
     lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
     items = []
-    current_section = "Course Content"
+    current_sec_num = "1"
     
-    # Regex patterns to identify Udemy's copied text structure
-    section_pattern = re.compile(r"^(Section\s+\d+[:\s-].*)", re.IGNORECASE)
-    duration_pattern = re.compile(r"^(\d{1,2}:\d{2}(?::\d{2})?|\d+\s*(?:min|hr|questions?|pages?))$", re.IGNORECASE)
+    section_pattern = re.compile(r"^Section\s+(\d+)[:\s-]*(.*)", re.IGNORECASE)
+    duration_pattern = re.compile(r"^(\d{1,2}:\d{2}(?::\d{2})?|\d+\s*hr\s*\d+\s*min|\d+\s*(?:min|hr|questions?|pages?))$", re.IGNORECASE)
     meta_pattern = re.compile(r"^(\d+\s+lectures?\s*•.*|\d+\s*/\s*\d+\s*\|.*|Expand all sections|Collapse all sections|Course content|Preview|Start|Resources)$", re.IGNORECASE)
 
     i = 0
     while i < len(lines):
         line = lines[i]
 
-        # Detect Section Headers (e.g., "Section 1: Introduction")
-        if section_pattern.match(line):
-            current_section = line
+        # Detect Section Number (e.g., "Section 1: Introduction" -> "1")
+        sec_match = section_pattern.match(line)
+        if sec_match:
+            current_sec_num = sec_match.group(1)
             i += 1
             continue
 
-        # Skip Udemy UI noise (e.g., "5 lectures • 24min", "Preview")
         if meta_pattern.match(line) or duration_pattern.match(line):
             i += 1
             continue
 
-        # Check if the next line is a duration (indicates current line is a lecture title)
         next_line = lines[i + 1] if i + 1 < len(lines) else ""
         next_next_line = lines[i + 2] if i + 2 < len(lines) else ""
 
         if duration_pattern.match(next_line):
-            items.append((current_section, line, next_line))
+            items.append((int(current_sec_num), line, next_line))
             i += 2
         elif next_line.lower() in ["preview", "start"] and duration_pattern.match(next_next_line):
-            items.append((current_section, line, next_next_line))
+            items.append((int(current_sec_num), line, next_next_line))
             i += 3
         else:
-            # Fallback for numbered lectures without clear duration lines (e.g., "1. Welcome")
             if re.match(r"^\d+\.\s+.+", line):
-                items.append((current_section, line, ""))
+                items.append((int(current_sec_num), line, ""))
             i += 1
 
     return items
 
-def build_excel_bytes(course_title, items):
+def build_group_excel(items, students):
     wb = openpyxl.Workbook()
     ws = wb.active
-    ws.title = "Course Checklist"
+    ws.title = "Study Tracker"
 
-    header_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
-    header_font = Font(color="FFFFFF", bold=True, size=11)
-    title_font = Font(size=14, bold=True, color="0F172A")
-    thin_border = Border(
-        left=Side(style="thin", color="CBD5E1"),
-        right=Side(style="thin", color="CBD5E1"),
-        top=Side(style="thin", color="CBD5E1"),
-        bottom=Side(style="thin", color="CBD5E1")
-    )
-
-    ws["A1"] = course_title
-    ws["A1"].font = title_font
-
-    ws["A2"] = "Completion Progress:"
-    ws["A2"].font = Font(bold=True)
+    # Styling matching your screenshot
+    header_font = Font(name="Arial", size=11, bold=True, color="000000")
+    header_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    body_font = Font(name="Arial", size=10, color="000000")
     
-    total_rows = len(items)
-    end_row = total_rows + 4
-    ws["B2"] = f'=IFERROR(COUNTIF(D5:D{end_row}, "Done")/COUNTA(B5:B{end_row}), 0)'
-    ws["B2"].number_format = "0.0%"
-    ws["B2"].font = Font(bold=True, color="16A34A", size=12)
+    thin_side = Side(style="thin", color="E2E8F0")
+    header_bottom = Side(style="medium", color="CBD5E1")
+    
+    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+    header_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=header_bottom)
 
-    headers = ["Section", "Lecture Title", "Duration", "Status", "Notes"]
-    ws.append([])
+    # Row 1: Headers (Section, Title, Time, Week, + Student Names)
+    headers = ["Section", "Title", "Time", "Week"] + students
     ws.append(headers)
+    ws.row_dimensions[1].height = 24
 
-    for col_num in range(1, 6):
-        cell = ws.cell(row=4, column=col_num)
-        cell.fill = header_fill
+    for col_idx in range(1, len(headers) + 1):
+        cell = ws.cell(row=1, column=col_idx)
         cell.font = header_font
-        cell.alignment = Alignment(horizontal="left", vertical="center")
+        cell.fill = header_fill
+        cell.border = header_border
+        cell.alignment = Alignment(
+            horizontal="center" if col_idx in [1, 4] or col_idx >= 5 else "left",
+            vertical="center"
+        )
 
-    for idx, (sec, lec, dur) in enumerate(items, start=5):
-        ws.cell(row=idx, column=1, value=sec)
-        ws.cell(row=idx, column=2, value=lec)
-        ws.cell(row=idx, column=3, value=dur)
-        ws.cell(row=idx, column=4, value="Pending")
-        ws.cell(row=idx, column=5, value="")
+    # Populate Rows starting at Row 2
+    for row_idx, (sec_num, title, duration) in enumerate(items, start=2):
+        ws.row_dimensions[row_idx].height = 20
 
-        for col_num in range(1, 6):
-            c = ws.cell(row=idx, column=col_num)
-            c.border = thin_border
-            c.alignment = Alignment(vertical="center", wrap_text=(col_num in [1, 2, 5]))
+        c_sec = ws.cell(row=row_idx, column=1, value=sec_num)
+        c_sec.font = body_font
+        c_sec.alignment = Alignment(horizontal="right", vertical="center")
+        c_sec.border = cell_border
 
-    dv = DataValidation(type="list", formula1='"Pending,Done"', allow_blank=False)
-    ws.add_data_validation(dv)
-    if total_rows > 0:
-        dv.add(f"D5:D{end_row}")
+        c_title = ws.cell(row=row_idx, column=2, value=title)
+        c_title.font = body_font
+        c_title.alignment = Alignment(horizontal="left", vertical="center")
+        c_title.border = cell_border
 
-    column_widths = {"A": 32, "B": 55, "C": 14, "D": 15, "E": 30}
-    for col_letter, width in column_widths.items():
-        ws.column_dimensions[col_letter].width = width
+        c_time = ws.cell(row=row_idx, column=3, value=duration)
+        c_time.font = body_font
+        c_time.alignment = Alignment(horizontal="left", vertical="center")
+        c_time.border = cell_border
 
-    ws.freeze_panes = "A5"
+        c_week = ws.cell(row=row_idx, column=4, value="")
+        c_week.font = body_font
+        c_week.alignment = Alignment(horizontal="center", vertical="center")
+        c_week.border = cell_border
+
+        # Student Checkbox Columns
+        for s_offset in range(len(students)):
+            col_idx = 5 + s_offset
+            c_chk = ws.cell(row=row_idx, column=col_idx, value=False)
+            c_chk.checkbox = True  # Native Excel Checkbox
+            c_chk.alignment = Alignment(horizontal="center", vertical="center")
+            c_chk.border = cell_border
+
+    # Set Column Widths
+    ws.column_dimensions["A"].width = 10
+    ws.column_dimensions["B"].width = 68
+    ws.column_dimensions["C"].width = 12
+    ws.column_dimensions["D"].width = 10
+    for s_offset in range(len(students)):
+        col_letter = get_column_letter(5 + s_offset)
+        ws.column_dimensions[col_letter].width = 14
+
+    ws.freeze_panes = "A2"
 
     output = io.BytesIO()
     wb.save(output)
@@ -116,40 +127,47 @@ def build_excel_bytes(course_title, items):
     return output
 
 def sanitize_filename(name):
-    return re.sub(r'[\\/*?:"<>|]', "", name)[:60].strip() or "Udemy_Course"
+    return re.sub(r'[\\/*?:"<>|]', "", name)[:60].strip() or "Udemy_Study_Tracker"
 
 # --- Web App UI ---
-st.title("✅ CourseCheck")
-st.write("Turn any Udemy course syllabus into a trackable Excel checklist in 10 seconds.")
+st.title("✅ CourseCheck Group Tracker")
+st.write("Generate a multi-student Excel checklist with clickable checkboxes from any Udemy course.")
 
 st.markdown("""
 **How to use:**
 1. Open your Udemy course page and click **Expand all sections** under *Course content*.
-2. Highlight the syllabus with your mouse (or press **Ctrl + A** to select the whole page) and press **Ctrl + C** (or **Cmd + C** on Mac).
-3. Paste it into the box below!
+2. Press **Ctrl + A** (or **Cmd + A** on Mac) and **Ctrl + C** (or **Cmd + C**).
+3. Enter your study group names and paste the syllabus below!
 """)
 
-course_title = st.text_input("Course Name (Optional)", placeholder="e.g., 100 Days of Code: Python Bootcamp")
-pasted_text = st.text_area("Paste Copied Udemy Syllabus Here", height=250, placeholder="Section 1: Introduction\n1. Welcome to the Course\n03:45...")
+col1, col2 = st.columns(2)
+with col1:
+    course_title = st.text_input("Course Name (for filename)", placeholder="e.g., Full Stack Bootcamp")
+with col2:
+    students_input = st.text_input("Student Names (comma-separated)", value="Preethy, Mazen")
+
+pasted_text = st.text_area("Paste Copied Udemy Syllabus Here", height=240, placeholder="Section 1: Introduction\n1. Welcome to the Course\n03:45...")
 
 if st.button("Generate Excel Checklist", type="primary"):
     if not pasted_text.strip():
         st.warning("Please paste the copied text from your Udemy course page first.")
     else:
+        students = [s.strip() for s in students_input.split(",") if s.strip()]
+        if not students:
+            students = ["Student 1"]
+
         items = parse_pasted_syllabus(pasted_text)
         if not items:
-            st.error("Couldn't detect any lectures. Make sure you clicked **'Expand all sections'** before copying the page.")
+            st.error("Couldn't detect any lectures. Make sure you clicked **'Expand all sections'** before copying.")
         else:
-            final_title = course_title.strip() or "Udemy Course Checklist"
-            st.success(f"Extracted **{len(items)} lectures** across your sections!")
-            
-            excel_data = build_excel_bytes(final_title, items)
-            clean_name = sanitize_filename(final_title)
+            st.success(f"Extracted **{len(items)} items** with checkbox columns for: **{', '.join(students)}**!")
+            excel_data = build_group_excel(items, students)
+            clean_name = sanitize_filename(course_title)
             
             st.download_button(
                 label="📥 Download Excel Checklist (.xlsx)",
                 data=excel_data,
-                file_name=f"{clean_name}_Checklist.xlsx",
+                file_name=f"{clean_name}_Tracker.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 type="primary"
             )
